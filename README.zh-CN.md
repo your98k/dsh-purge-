@@ -12,9 +12,9 @@
 [![GitHub Forks](https://img.shields.io/github/forks/kingcharleslzy-ai/dsh-purge?style=flat&logo=github&label=Forks)](https://github.com/kingcharleslzy-ai/dsh-purge/forks)
 [![GitTrend 日榜第 18 名，2026 年 10 月 21 日](https://img.shields.io/static/v1?label=GitTrend%20Daily&message=%2318%20%C2%B7%202026-10-21&color=7354ad)](https://gittrend.io/repo/kingcharleslzy-ai/dsh-purge)
 
-当前版本 **1.8.16** · 适配 **DSH Desktop 0.3.0-rc.4** · [0.3.0-rc.1 / rc.2 / rc.3 / rc.4 兼容范围](docs/compatibility.md) · [English](docs/README.en.md)
+当前版本 **1.8.17** · 适配 **DSH Desktop 0.3.0-rc.4** · [0.3.0-rc.1 / rc.2 / rc.3 / rc.4 兼容范围](docs/compatibility.md) · [English](docs/README.en.md)
 
-1.8.16 修复 DSH 0.3 新会话与时间上下文刷新后拒答自动重试不触发的问题：只识别真实用户后的连续宿主提醒，重试只改系统提示、不改写历史消息，提醒尾部跳过 seed 臂；同时合入 Web CLI 归属核对、子智能体设置跨 schema 兼容、Windows 官方更新独立助手交接与失败诊断、拒答跳过原因审计。默认提示词与 tuning 默认值不变。[发行说明](https://github.com/kingcharleslzy-ai/dsh-purge/releases/tag/v1.8.16)。
+1.8.17 合并 Codex 12 月 20 日的原生压缩与恢复修复，并包含 1.8.16 的可选 Off 面板开关：压缩默认交还 DSH，不再拦截摘要或生成回退交接；需要时可在「状态」显式开启本地兜底或仅记录压缩失败，诊断收进高级选项。另修复会话级压缩事件隔离、Windows 无硬链接备份与截断拒绝、官方更新 installer worker 校验、相等长度 tuning 同步及原生提示词按提供方/模型保留。[发行说明](https://github.com/kingcharleslzy-ai/dsh-purge/releases/tag/v1.8.17)。
 
 **原项目与作者**：小杨 / YuJunZhiXue 是历史上游 dsh-purge 的作者署名。本仓库独立维护社区版，保留上游版权和 MIT 许可证。历史署名不代表对当前同名 GitHub 账号身份的核实。详见[署名记录](NOTICE.md)与[许可证](LICENSE)。
 
@@ -135,7 +135,7 @@ dsh-purge Community 是一个跑在你自己机器上的 Harness 附加组件。
 下面命令适用于**已经安装 `dsh` 命令、且使用 `web` profile 的 CLI/Web 用户**，在 macOS/Linux 终端或 Windows PowerShell 中运行。桌面版用户优先用上面的界面；不要为了安装插件再用 `npx` 下载另一套宿主。
 
 ```sh
-dsh plugin --profile web add "https://github.com/kingcharleslzy-ai/dsh-purge/releases/download/v1.8.16/dsh-purge-community-1.8.16.tgz"
+dsh plugin --profile web add "https://github.com/kingcharleslzy-ai/dsh-purge/releases/download/v1.8.17/dsh-purge-community-1.8.17.tgz"
 ```
 
 `web` 必须与实际启动的 profile 一致；自定义数据目录需要沿用该实例的 `DSH_HOME`。命令使用本次发行的固定版本 URL；不是 `npm install -g`，也不是安装裸 npm 包名。本项目通过 GitHub 发行，**不要替换成 `add dsh-purge` 或 `add dsh-purge-community`**。官方 CLI 的安装不会额外运行我们安装器的 Release SHA256 比对及迁移快照；需要这些功能时选方式三。[官方 CLI 安装说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.zh.md)
@@ -270,7 +270,7 @@ macOS 用 ⌘Q 退出，Windows 从系统托盘退出。插件不会代你重启
 
 | 组件 | 值 |
 | --- | --- |
-| 插件 | `dsh-purge-community` 1.8.16 |
+| 插件 | `dsh-purge-community` 1.8.17 |
 | 已验证宿主 | DSH Desktop [0.3.0-rc.4 / 0.3.0-rc.3 / 0.3.0-rc.2 / 0.3.0-rc.1](docs/compatibility.md) / 0.2.2-rc.3 / 0.2.2-rc.2 / 0.2.2-rc.1 / 0.2.1-rc.1 / 0.2.1-rc.2 / 0.2.1-rc.3 / 0.2.1-rc.5 |
 | 0.2.2-rc.2 | 历史 macOS 版本补丁回归零漂移；Windows 仅验证预设卡片与启动诊断，未复测补丁。 |
 | 其它宿主 | 允许安装，自检会标「未验证」；先看 `diagnose` |
@@ -384,4 +384,4 @@ DSH Store 申请必须填写 **Plugin path：`.`**，安装根目录的 `dsh-pur
 1.7.20 起新增 `excludeSessions`（按会话 id 排除注入）与 `layers`（按层关闭 main/boost/protocol），并在面板「提示词」页提供对应 UI；两者均为可选，不写则行为与之前逐字一致。详见 [按会话排除与按层关闭](docs/granular-injection.md)。
 
 
-新增[自动上下文压缩守卫](docs/compaction-guard.md)：当原生 compaction 摘要被 Provider 内容过滤/明确拒绝（`Provider finish_reason: content_filter` 或结构化 `CONTENT_REFUSED`）时，按会话停止后续压缩请求（零额外上游调用），并生成本地、无 LLM、只含结构与计数、不含任何会话文本或原始错误的安全 HANDOFF；面板提供导出/复制、打开干净会话与忽略提示。配置位于 `tuning.json` 的 `compactionGuard`（默认 `guard`，可设 `observe` / `off`）；不修改宿主补丁、不自动重试、不改写旧会话历史。
+[上下文压缩](docs/compaction-guard.md)默认交给 DSH。需要在原会话继续时，可在「状态」开启「自动兜底（本地）」。原生摘要被拒或超限时，本地摘录由 DSH 验证后写入当前会话，可能遗漏细节。排查问题可在「状态 → 高级选项」选择「仅记录压缩失败」。白名单模式仅处理勾选的预设。

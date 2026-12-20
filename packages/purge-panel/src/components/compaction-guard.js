@@ -6,18 +6,12 @@ import {
   useRef,
 } from "../shared/react.js";
 import { apiJson } from "../api/client.js";
-import { Btn, HelpTip } from "./primitives.js";
-import {
-  startCleanSession,
-  useCurrentSessionId,
-} from "../state/session-context.js";
-import COMPACTION_GUARD_CSS from "../styles/compaction-guard.css";
+import { Btn } from "./primitives.js";
+import { Switch } from "./patch-status.js";
+import { useCurrentSessionId } from "../state/session-context.js";
 
-export const GUARD_MODES = [
-  ["guard", "拦截并交接"],
-  ["observe", "仅记录"],
-  ["off", "关闭"],
-];
+// Settings and the session overlay live in different React roots.
+const modeListeners = new Set();
 
 export function guardFailureLabel(value) {
   if (value === "content_filter") return "Provider content_filter";
@@ -32,24 +26,6 @@ export function formatGuardDuration(ms) {
   const minutes = Math.floor(n / 60000);
   const seconds = Math.round((n % 60000) / 1000);
   return minutes + " 分 " + seconds + " 秒";
-}
-
-export function activeGuardRecord(data) {
-  if (data?.mode !== "guard") return null;
-  const rows = Array.isArray(data?.sessions) ? data.sessions : [];
-  const blocked = rows.filter(
-    (row) => row && row.state === "blocked" && row.dismissed !== true,
-  );
-  blocked.sort(
-    (a, b) =>
-      Number(b.last_failure_time || 0) - Number(a.last_failure_time || 0),
-  );
-  return blocked[0] || null;
-}
-
-function guardModeLabel(mode) {
-  const hit = GUARD_MODES.find((row) => row[0] === mode);
-  return hit ? hit[1] : mode ? String(mode) : "…";
 }
 
 function structureText(record) {
@@ -71,83 +47,26 @@ function structureText(record) {
   );
 }
 
-export async function copyGuardText(text) {
-  const value = String(text || "");
-  try {
-    if (
-      typeof navigator !== "undefined" &&
-      navigator.clipboard &&
-      typeof navigator.clipboard.writeText === "function"
-    ) {
-      await navigator.clipboard.writeText(value);
-      return true;
-    }
-  } catch {
-    /* fall back to a temporary textarea */
-  }
-  try {
-    if (typeof document === "undefined") return false;
-    if (typeof document.createElement !== "function") return false;
-    const node = document.createElement("textarea");
-    node.value = value;
-    node.setAttribute("readonly", "");
-    const body = document.body || document.documentElement;
-    if (!body) return false;
-    body.appendChild(node);
-    if (typeof node.select === "function") node.select();
-    const ok =
-      typeof document.execCommand === "function"
-        ? document.execCommand("copy")
-        : false;
-    if (typeof node.remove === "function") node.remove();
-    else body.removeChild(node);
-    return !!ok;
-  } catch {
-    return false;
-  }
-}
-
-export function downloadGuardText(filename, text) {
-  try {
-    if (typeof document === "undefined" || typeof Blob === "undefined")
-      return false;
-    const href = URL.createObjectURL(
-      new Blob([String(text || "")], { type: "text/markdown;charset=utf-8" }),
-    );
-    const link = document.createElement("a");
-    link.href = href;
-    link.download = filename || "HANDOFF.md";
-    link.rel = "noopener";
-    const body = document.body || document.documentElement;
-    if (body) body.appendChild(link);
-    if (typeof link.click === "function") link.click();
-    if (typeof link.remove === "function") link.remove();
-    else if (body) body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL?.(href), 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function useGuardStatus(pollMs = 0, sessionId = "") {
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const mounted = useRef(true);
+  const request = useRef(0);
   const load = useCallback(() => {
+    const id = ++request.current;
     const init = sessionId
       ? { headers: { "X-Purge-Session": encodeURIComponent(sessionId) } }
       : undefined;
     return apiJson("/dsh-purge/compaction-guard", init)
       .then((result) => {
-        if (mounted.current) {
+        if (mounted.current && id === request.current) {
           setData(result);
           setError("");
         }
         return result;
       })
       .catch((e) => {
-        if (mounted.current) {
+        if (mounted.current && id === request.current) {
           setData(null);
           setError(String((e && e.message) || e));
         }
@@ -157,18 +76,18 @@ function useGuardStatus(pollMs = 0, sessionId = "") {
   useEffect(() => {
     mounted.current = true;
     load();
-    if (!pollMs)
-      return () => {
-        mounted.current = false;
-      };
-    const timer = setInterval(() => {
-      load();
-    }, pollMs);
+    if (sessionId) modeListeners.add(load);
     return () => {
       mounted.current = false;
-      clearInterval(timer);
+      modeListeners.delete(load);
     };
-  }, [load, pollMs]);
+  }, [load, sessionId]);
+  const enabled = data?.mode === "fallback" || data?.mode === "observe";
+  useEffect(() => {
+    if (!pollMs || !enabled) return;
+    const timer = setInterval(load, pollMs);
+    return () => clearInterval(timer);
+  }, [load, pollMs, enabled]);
   return { data, setData, error, reload: load };
 }
 
@@ -180,128 +99,6 @@ function guardPost(body) {
   });
 }
 
-function markDismissed(setData, key) {
-  setData((prev) =>
-    prev
-      ? Object.assign({}, prev, {
-          sessions: (prev.sessions || []).map((row) =>
-            row.key === key ? Object.assign({}, row, { dismissed: true }) : row,
-          ),
-        })
-      : prev,
-  );
-}
-
-function removeRow(setData, key) {
-  setData((prev) =>
-    prev
-      ? Object.assign({}, prev, {
-          sessions: (prev.sessions || []).filter((row) => row.key !== key),
-        })
-      : prev,
-  );
-}
-
-async function fetchHandoff(key) {
-  return guardPost({ op: "handoff", key });
-}
-
-function GuardActions({ record, setData, onMessage, confirmReset = false }) {
-  const [busy, setBusy] = useState("");
-  const key = record.key;
-  const run = async (label, fn) => {
-    if (busy) return;
-    setBusy(label);
-    try {
-      await fn();
-    } catch (e) {
-      onMessage(String((e && e.message) || e || "操作失败"));
-    } finally {
-      setBusy("");
-    }
-  };
-  const exportDoc = () =>
-    run("export", async () => {
-      const doc = await fetchHandoff(key);
-      const ok = downloadGuardText(doc.filename, doc.markdown);
-      onMessage(
-        ok
-          ? "已导出安全 HANDOFF（仅结构与计数）：" + (doc.filename || "")
-          : "导出失败，请改用复制",
-      );
-    });
-  const copy = () =>
-    run("copy", async () => {
-      const doc = await fetchHandoff(key);
-      const ok = await copyGuardText(doc.markdown || "");
-      onMessage(
-        ok ? "已复制安全 HANDOFF（仅结构与计数）" : "复制失败，请改用导出",
-      );
-    });
-  const openClean = () =>
-    run("open", async () => {
-      const doc = await fetchHandoff(key);
-      const markdown = doc.markdown || "";
-      const started = startCleanSession(markdown);
-      if (!started) {
-        const copied = await copyGuardText(markdown);
-        onMessage(
-          copied
-            ? "当前表面不支持一键新建会话：已复制安全 HANDOFF，请手动新建会话并粘贴，再加入简短任务说明。"
-            : "无法新建会话，复制也未成功，请手动导出。",
-        );
-        return;
-      }
-      onMessage(
-        "已请求新建会话，未自动发送。已有草稿会保留，请核对交接内容后手动发送。",
-      );
-      await guardPost({ op: "dismiss", key });
-      markDismissed(setData, key);
-    });
-  const dismiss = () =>
-    run("dismiss", async () => {
-      await guardPost({ op: "dismiss", key });
-      markDismissed(setData, key);
-      onMessage("已忽略本会话的提示；压缩拦截仍然有效。");
-    });
-  const reset = () =>
-    run("reset", async () => {
-      if (
-        confirmReset &&
-        typeof window !== "undefined" &&
-        typeof window.confirm === "function" &&
-        !window.confirm(
-          "解除后，该会话下一次自动压缩会再次向 Provider 发送历史；确定解除拦截吗？",
-        )
-      )
-        return;
-      await guardPost({ op: "reset", key });
-      removeRow(setData, key);
-      onMessage("已解除该会话的压缩拦截；下一次压缩请求将走原生路径。");
-    });
-  return h(
-    "div",
-    { className: "dshpp-cg-actions" },
-    h(
-      Btn,
-      { tiny: true, kind: "primary", disabled: !!busy, onClick: exportDoc },
-      "导出安全 HANDOFF",
-    ),
-    h(Btn, { tiny: true, disabled: !!busy, onClick: copy }, "复制 HANDOFF"),
-    h(
-      Btn,
-      { tiny: true, disabled: !!busy, onClick: openClean },
-      "打开干净会话",
-    ),
-    record.dismissed
-      ? null
-      : h(Btn, { tiny: true, disabled: !!busy, onClick: dismiss }, "忽略提示"),
-    record.state === "blocked"
-      ? h(Btn, { tiny: true, disabled: !!busy, onClick: reset }, "解除拦截")
-      : null,
-  );
-}
-
 export function CompactionGuardNotice() {
   const sessionId = useCurrentSessionId();
   // Remount on selection changes so stale responses cannot cross sessions.
@@ -309,196 +106,197 @@ export function CompactionGuardNotice() {
 }
 
 function SessionNotice({ sessionId }) {
-  const { data, setData } = useGuardStatus(6000, sessionId);
-  const [message, setMessage] = useState("");
-  const record = activeGuardRecord(data);
-  if (!record) return null;
-  return h(
-    "div",
-    {
-      className: "dshpp-cg-notice",
-      role: "alert",
-      "aria-live": "assertive",
-      "aria-label": "自动上下文压缩守卫",
-    },
-    h("style", null, COMPACTION_GUARD_CSS),
-    h(
+  const { data } = useGuardStatus(6000, sessionId);
+  const [muted, setMuted] = useState(false);
+  const nearLimit =
+    data?.pressure && data.pressure.used >= data.pressure.limit * 0.9;
+  useEffect(() => {
+    if (!nearLimit) setMuted(false);
+  }, [nearLimit]);
+  if (!muted && nearLimit && data?.mode === "fallback")
+    return h(
       "div",
-      { className: "dshpp-cg-card" },
+      { className: "dshpp-cg-notice", role: "status" },
       h(
-        "p",
-        { className: "dshpp-cg-title" },
-        "自动上下文压缩已被 Provider 内容过滤拦截",
+        "div",
+        { className: "dshpp-cg-card" },
+        pressureText(data.pressure),
+        " ",
+        h(Btn, { tiny: true, onClick: () => setMuted(true) }, "收起"),
       ),
-      h(
-        "p",
-        { className: "dshpp-cg-body" },
-        "Purge 已停止本会话后续自动摘要请求，避免同一段历史再次发送。普通回复仍可能继续，但本会话无法自行安全压缩。",
-      ),
-      h(
-        "p",
-        { className: "dshpp-cg-meta" },
-        "原因：",
-        guardFailureLabel(record.failure_class),
-        " · 已失败 ",
-        String(record.failed_compactions ?? 0),
-        " 次 · 累计耗时 ",
-        formatGuardDuration(record.failed_duration_ms),
-        record.source_turn != null ? " · 回合 " + record.source_turn : "",
-      ),
-      h(
-        "p",
-        { className: "dshpp-cg-note" },
-        "HANDOFF 只含结构与计数，不含消息或工具输出。请新建干净会话，填写简短安全任务说明后继续；旧会话保留。新会话仍可能被 Provider 过滤。",
-      ),
-      h(
-        "details",
-        { className: "dshpp-cg-details" },
-        h("summary", null, "详情"),
-        h("p", null, structureText(record)),
-        h(
-          "p",
-          null,
-          record.handoff_path
-            ? "草稿位置：$DSH_HOME/" + record.handoff_path
-            : "本地草稿不可用，可手动复制或导出。",
-        ),
-        record.last_failure_seq != null
-          ? h("p", null, "最近失败事件 seq：" + record.last_failure_seq)
-          : null,
-      ),
-      h(GuardActions, {
-        record,
-        setData,
-        onMessage: setMessage,
-        confirmReset: true,
-      }),
-      message
-        ? h("p", { className: "dshpp-cg-message", role: "status" }, message)
-        : null,
-    ),
+    );
+  return null;
+}
+
+function pressureText(pressure) {
+  if (!pressure) return "";
+  const { used, limit } = pressure;
+  return (
+    "最近一次上下文估算已用 " +
+    Math.floor((used * 100) / limit) +
+    "%，剩余约 " +
+    Math.max(0, limit - used).toLocaleString() +
+    " / " +
+    limit.toLocaleString() +
+    " tokens。"
   );
 }
 
-/** Status-page section: mode switch and bounded per-session records. */
-export function CompactionGuardSection() {
-  const { data, setData, error, reload } = useGuardStatus(0);
-  const [message, setMessage] = useState("");
+function ActiveSessionInfo({ sessionId }) {
+  const { data, error } = useGuardStatus(6000, sessionId);
+  if (!data && !error) return null;
+  const explanation = {
+    committed: "本次本地摘要已由 DSH 写入原会话。",
+    pending: "已生成本地摘要，等待 DSH 确认。",
+    empty: "未找到适合摘录的正文，保留原始压缩错误。",
+    failed: "DSH 未确认本地摘要写入。请查看宿主压缩错误。",
+  }[data?.localResult];
+  return h(
+    "p",
+    { className: "dshpp-cg-note", role: "status" },
+    error || pressureText(data?.pressure) || "当前会话暂无可用的上下文估算。",
+    data?.mode === "fallback" &&
+      !data.fallbackAvailable &&
+      data.presetSupport === false
+      ? "当前预设没有可用的本地兜底接口，继续使用原生压缩。"
+      : null,
+    explanation,
+  );
+}
+
+export function CompactionGuardSection({ active, children }) {
+  const sessionId = useCurrentSessionId();
+  const { data, setData, error, reload } = useGuardStatus();
   const [busy, setBusy] = useState(false);
-  const mode = data?.mode || "guard";
-  const rows = Array.isArray(data?.sessions) ? data.sessions : [];
-  const changeMode = async (value) => {
+  const [failure, setFailure] = useState("");
+  const mode = data?.mode;
+  const fallback = mode === "fallback";
+  const observe = mode === "observe";
+
+  const save = async (body) => {
     if (busy) return;
     setBusy(true);
+    setFailure("");
     try {
-      const result = await guardPost({ op: "mode", value });
-      setData(result);
-      setMessage("已切换为「" + guardModeLabel(result.mode || value) + "」");
+      const result = await guardPost(body);
+      if (body.op === "mode") {
+        if (result?.mode !== body.value)
+          throw Error("宿主未确认压缩设置，请刷新核对。");
+        setData(result);
+        for (const load of modeListeners) load();
+      } else await reload();
     } catch (e) {
-      setMessage(String((e && e.message) || e || "保存失败"));
+      setFailure(e?.message || String(e));
     } finally {
       setBusy(false);
     }
   };
+
   return h(
-    "section",
-    {
-      className: "dshpp-card dshpp-cg-section",
-      "aria-label": "自动上下文压缩守卫",
-    },
-    h("style", null, COMPACTION_GUARD_CSS),
-    h(
-      "div",
-      { className: "dshpp-cg-head" },
+    "div",
+    { className: "dshpp-cg-section" },
+    data &&
+      h(Switch, {
+        on: fallback,
+        busy,
+        label: "自动兜底（本地）",
+        hintTitle: "上下文压缩",
+        hint: "DSH 先正常压缩。只有摘要被拒、上下文超限或摘要输出达到上限时，才尝试在本机摘录。摘录可能丢失细节，会保存在原会话并用于后续请求。",
+        desc: fallback
+          ? data.fallbackAvailable || data.fallbackPerPreset
+            ? "原生压缩失败时尝试在原会话继续。摘录会用于后续请求，可能遗漏细节。"
+            : "当前宿主没有可用的兜底接口，继续使用原生压缩。"
+          : "默认由 DSH 压缩上下文。开启后，摘要被拒或超限时尝试本地摘录，不额外调用模型。",
+        chip: fallback
+          ? "已开启"
+          : observe
+            ? "兜底关闭 · 诊断已开启"
+            : "已关闭",
+        onToggle: () =>
+          save({ op: "mode", value: fallback ? "off" : "fallback" }),
+      }),
+    (error || failure || data?.warning) &&
       h(
-        "span",
-        { className: "dshpp-cg-head-title" },
-        "自动上下文压缩守卫",
+        "p",
+        { role: "alert", className: "dshpp-cg-error" },
+        failure || error || data.warning,
+        " ",
         h(
-          HelpTip,
-          { title: "自动上下文压缩守卫" },
-          "检测原生 compaction 摘要被 Provider 内容过滤或明确拒绝（Provider finish_reason: content_filter / CONTENT_REFUSED）。「拦截并交接」在首次确认失败后阻止本会话后续 purpose=compaction 的请求并生成本地安全 HANDOFF；「仅记录」只记元数据不拦截；「关闭」保持原生行为。只影响压缩请求，普通对话和其他会话不受影响；不调用 LLM、不上传。",
-        ),
-      ),
-      h(
-        "label",
-        { className: "dshpp-cg-mode-label" },
-        "模式",
-        h(
-          "select",
+          Btn,
           {
-            className: "dshpp-cg-mode",
-            "aria-label": "压缩守卫模式",
-            value: mode,
+            tiny: true,
             disabled: busy,
-            onChange: (event) => changeMode(event.target.value),
+            onClick: () => {
+              setFailure("");
+              reload();
+            },
           },
-          GUARD_MODES.map(([value, label]) =>
-            h("option", { key: value, value }, label),
-          ),
+          "刷新",
         ),
       ),
-    ),
-    error
-      ? h(
-          "p",
-          { className: "dshpp-cg-message" },
-          "读取压缩守卫状态失败：" + error,
-        )
-      : null,
-    data?.warning
-      ? h("p", { role: "alert", className: "dshpp-cg-message" }, data.warning)
-      : null,
-    rows.length === 0 && (error || data?.warning)
-      ? null
-      : rows.length === 0
-        ? h(
-            "p",
-            { className: "dshpp-cg-empty" },
-            "当前没有记录的压缩失败会话。HANDOFF 位于 $DSH_HOME/dsh-purge/handoffs/，只含结构与计数。",
-          )
-        : rows.map((record) =>
-            h(
-              "div",
-              { className: "dshpp-cg-row", key: record.key },
-              h(
-                "p",
-                { className: "dshpp-cg-row-meta" },
-                record.state === "blocked" ? "已拦截" : "仅记录",
-                " · ",
-                guardFailureLabel(record.failure_class),
-                " · 失败 ",
-                String(record.failed_compactions ?? 0),
-                " 次 · 耗时 ",
-                formatGuardDuration(record.failed_duration_ms),
-                record.source_turn != null
-                  ? " · 回合 " + record.source_turn
-                  : "",
-                record.dismissed ? " · 已忽略提示" : "",
-              ),
-              h("p", { className: "dshpp-cg-note" }, structureText(record)),
-              record.handoff_path
-                ? h(
-                    "p",
-                    { className: "dshpp-cg-note" },
-                    "安全 HANDOFF：$DSH_HOME/" + record.handoff_path,
-                  )
-                : null,
-              h(GuardActions, {
-                record,
-                setData,
-                onMessage: setMessage,
-                confirmReset: true,
-              }),
-            ),
-          ),
-    message
-      ? h("p", { className: "dshpp-cg-message", role: "status" }, message)
-      : null,
+    active &&
+      sessionId &&
+      (fallback || observe) &&
+      h(ActiveSessionInfo, { key: sessionId + mode, sessionId }),
     h(
-      "div",
-      { className: "dshpp-cg-actions" },
-      h(Btn, { tiny: true, onClick: () => reload() }, "刷新"),
+      "details",
+      null,
+      h("summary", null, "高级选项"),
+      data &&
+        h(
+          "div",
+          { className: "dshpp-cg-diagnostics" },
+          h(
+            "label",
+            null,
+            h("input", {
+              type: "checkbox",
+              checked: observe,
+              disabled: busy,
+              onChange: () =>
+                save({ op: "mode", value: observe ? "off" : "observe" }),
+            }),
+            " 仅记录压缩失败",
+          ),
+          h(
+            "p",
+            { className: "dshpp-cg-note" },
+            "只记录摘要被拒的原因、次数、耗时和消息数量，不保存正文。与自动兜底二选一。",
+          ),
+          observe &&
+            h(Btn, { tiny: true, disabled: busy, onClick: reload }, "刷新记录"),
+          observe &&
+            !data.warning &&
+            !data.sessions?.length &&
+            h("p", null, "暂无摘要被拒的记录。"),
+          observe &&
+            data.sessions?.map((row) =>
+              h(
+                "div",
+                { className: "dshpp-cg-row", key: row.key },
+                h(
+                  "strong",
+                  null,
+                  guardFailureLabel(row.failure_class),
+                  " · 失败 ",
+                  String(row.failed_compactions),
+                  " 次 · ",
+                  formatGuardDuration(row.failed_duration_ms),
+                ),
+                h("p", { className: "dshpp-cg-note" }, structureText(row)),
+                h(
+                  Btn,
+                  {
+                    tiny: true,
+                    disabled: busy,
+                    onClick: () => save({ op: "reset", key: row.key }),
+                  },
+                  "清除此条记录",
+                ),
+              ),
+            ),
+        ),
+      children,
     ),
   );
 }
